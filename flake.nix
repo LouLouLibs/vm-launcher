@@ -15,40 +15,7 @@
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
 
-      # mirage-crypto < 2.3.0 has CVE-2026-87732/-87733/-87735/-87736
-      # (spread over mirage-crypto, -pk, -ec; the worst: authenticated
-      # decryption exposes plaintext before the tag check, and -pk is the
-      # RSA under the proxy's MITM CA). nixos-26.05 flags all three
-      # packages via knownVulnerabilities, which makes any consumer that
-      # `follows` a recent 26.05 into this flake refuse to
-      # evaluate — and our own nixpkgs pin carries 2.1.0 too. Pin 2.3.0
-      # (the release that clears every listed CVE) until a base nixpkgs
-      # ships ≥2.3.0; the versionOlder guard makes the whole block a
-      # no-op (delete it then) once one does. The -pk/-ec overrides only
-      # strip the flags hardcoded in their nixpkgs expressions — their
-      # version/src already follow the scope's mirage-crypto.
-      ocamlPackages =
-        if pkgs.lib.versionOlder pkgs.ocamlPackages.mirage-crypto.version "2.3.0" then
-          pkgs.ocamlPackages.overrideScope (
-            ofinal: oprev:
-            let
-              clearVulns = p: p.overrideAttrs (old: {
-                meta = old.meta // { knownVulnerabilities = [ ]; };
-              });
-            in {
-              mirage-crypto = clearVulns (oprev.mirage-crypto.overrideAttrs (old: rec {
-                version = "2.3.0";
-                src = pkgs.fetchurl {
-                  url = "https://github.com/mirage/mirage-crypto/releases/download/v${version}/mirage-crypto-${version}.tbz";
-                  hash = "sha256-hA+/QTZgW0ofHdXAYRkyonT+O/l0ZMgqazqXMaaOII4=";
-                };
-              }));
-              mirage-crypto-pk = clearVulns oprev.mirage-crypto-pk;
-              mirage-crypto-ec = clearVulns oprev.mirage-crypto-ec;
-            }
-          )
-        else
-          pkgs.ocamlPackages;
+      ocamlPackages = pkgs.ocamlPackages;
 
       # The two executables this flake builds. Names here match what
       # gets installed into $out/bin/ (NOT the dune target names —
@@ -71,6 +38,10 @@
         # dune rule to ask, so hand it the rev the flake was locked at.
         VM_LAUNCHER_REV = self.shortRev or self.dirtyShortRev or "unknown";
         duneVersion = "3";
+        # buildDunePackage defaults to out/dev/man/doc outputs (nixpkgs
+        # 2026-12); the installPhase below writes only the executables
+        # into $out, and Nix fails on outputs that were never created.
+        outputs = [ "out" ];
 
         # makeWrapper: the installed launcher defaults VM_LAUNCHER_FLAKE to
         # this flake's own store path, which carries the vendored guest

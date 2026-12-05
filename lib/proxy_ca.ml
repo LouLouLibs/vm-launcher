@@ -24,7 +24,7 @@ let validity_window () =
 
 let dn_of_cn cn =
   [ X509.Distinguished_name.(Relative_distinguished_name.singleton
-      (CN cn))
+      (CN (Common_name.v cn)))
   ]
 
 type ca = {
