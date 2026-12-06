@@ -49,6 +49,12 @@ let proxy_auth_specs : string list ref = ref []
 let proxy_auth_config_path = ref ""
 let secret_dir = ref ""
 let gen_ca = ref false
+(* Relay mode (Apptainer backend, #18): the cage has no network, only a
+   unix socket to the host-side proxy. Inside it, this process listens
+   on loopback and forwards every byte to that socket, so tools keep
+   using HTTPS_PROXY=http://127.0.0.1:3128 unchanged. *)
+let relay_from = ref ""
+let relay_to = ref ""
 (* CONNECT to ports outside this set is rejected. Bash launcher used
    tinyproxy's ConnectPort 443 — only TLS. *)
 let allowed_connect_ports = [ 443 ]
@@ -64,7 +70,8 @@ Usage:
   vm-egress-proxy --gen-ca --proxy-ca-cert PATH --proxy-ca-key PATH
 
   --port PORT          listen port (default 3128)
-  --listen ADDR        bind address (default 127.0.0.1)
+  --listen ADDR        bind address (default 127.0.0.1), or unix:PATH for a
+                       socket file (created 0600; --port is then unused)
   --egress-hosts PATH  hostname-allowlist file (default /etc/vm-launcher/egress-hosts).
                        One hostname per line; blank + #-comment lines ignored.
                        Match is domain-suffix: an entry "foo.com" allows
@@ -98,6 +105,12 @@ MITM header injection:
                        --proxy-ca-key (must NOT exist yet) and exit.
                        Convenience for tests; production launchers
                        generate the CA themselves.
+
+Relay (no proxying, no allowlist; for a network-less container):
+  vm-egress-proxy --relay-from HOST:PORT --relay-to unix:PATH
+                       listen on HOST:PORT and copy each connection
+                       byte-for-byte to the unix socket PATH, where the
+                       real proxy listens.
 |}
 
 let print_help_and_exit () =
@@ -125,6 +138,10 @@ let speclist =
       "PATH file written by Stage.proxy_auth_config (TAB-separated HOST<TAB>HEADER<TAB>TEMPLATE)";
     "--secret-dir", Arg.Set_string secret_dir,
       "PATH directory of filename→contents secret files";
+    "--relay-from", Arg.Set_string relay_from,
+      "HOST:PORT relay mode: listen here";
+    "--relay-to", Arg.Set_string relay_to,
+      "unix:PATH relay mode: forward to this socket";
     "--gen-ca", Arg.Set gen_ca,
       " generate a fresh CA into --proxy-ca-cert/--proxy-ca-key and exit";
     "--help", Arg.Unit print_help_and_exit, " show this help and exit";
@@ -295,20 +312,43 @@ let handle_connection ?mitm allowlist upstreams (client_sock, client_addr) =
 
 (* ---------- main loop ---------- *)
 
+let unix_prefix = "unix:"
+
+let unix_path s =
+  let n = String.length unix_prefix in
+  if String.length s > n && String.sub s 0 n = unix_prefix then
+    Some (String.sub s n (String.length s - n))
+  else None
+
+(* A listening socket on ADDR:PORT, or on a socket file for unix:PATH
+   (stale file removed first; 0600 so only this user can connect). *)
+let listen_on ~port listen_addr =
+  match unix_path listen_addr with
+  | Some path ->
+      (try Unix.unlink path with Unix.Unix_error _ -> ());
+      let sock = Lwt_unix.socket Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+      Lwt_unix.bind sock (Unix.ADDR_UNIX path) >>= fun () ->
+      Unix.chmod path 0o600;
+      Lwt_unix.listen sock 32;
+      Lwt.return (sock, path)
+  | None ->
+      let addr =
+        Unix.ADDR_INET (Unix.inet_addr_of_string listen_addr, port)
+      in
+      let sock = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+      Lwt_unix.setsockopt sock Unix.SO_REUSEADDR true;
+      Lwt_unix.bind sock addr >>= fun () ->
+      Lwt_unix.listen sock 32;
+      Lwt.return (sock, Printf.sprintf "%s:%d" listen_addr port)
+
 let run ~port ~listen_addr ~allowlist ~upstreams ~mitm =
-  let addr =
-    Unix.ADDR_INET (Unix.inet_addr_of_string listen_addr, port)
-  in
-  let sock = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
-  Lwt_unix.setsockopt sock Unix.SO_REUSEADDR true;
-  Lwt_unix.bind sock addr >>= fun () ->
-  Lwt_unix.listen sock 32;
+  listen_on ~port listen_addr >>= fun (sock, where) ->
   let mitm_desc = match mitm with
     | None -> "off"
     | Some run -> Printf.sprintf "%d rules" (List.length run.rules)
   in
-  log "listening on %s:%d (allowlist=%d, upstreams=%d, mitm=%s)"
-    listen_addr port (List.length allowlist) (List.length upstreams)
+  log "listening on %s (allowlist=%d, upstreams=%d, mitm=%s)"
+    where (List.length allowlist) (List.length upstreams)
     mitm_desc;
   let rec accept_loop () =
     Lwt_unix.accept sock >>= fun pair ->
@@ -317,6 +357,59 @@ let run ~port ~listen_addr ~allowlist ~upstreams ~mitm =
     accept_loop ()
   in
   accept_loop ()
+
+(* Relay mode: loopback TCP in, unix socket out, bytes unchanged. *)
+let run_relay ~from ~to_path =
+  let host, port =
+    match String.rindex_opt from ':' with
+    | Some i ->
+        (String.sub from 0 i,
+         int_of_string (String.sub from (i + 1) (String.length from - i - 1)))
+    | None -> failwith ("--relay-from expects HOST:PORT, got " ^ from)
+  in
+  listen_on ~port host >>= fun (sock, where) ->
+  log "relaying %s -> unix:%s" where to_path;
+  (* Raw fds, no buffered channels: every read is written through at
+     once. When the proxy hangs up (e.g. after a 403 for a denied host)
+     the client is closed with it; when the client stops sending, only
+     the write half toward the proxy is shut, so its answer still
+     arrives. *)
+  let close fd = Lwt.catch (fun () -> Lwt_unix.close fd) (fun _ -> Lwt.return_unit) in
+  let shutdown_send fd =
+    try Lwt_unix.shutdown fd Unix.SHUTDOWN_SEND with Unix.Unix_error _ -> ()
+  in
+  let pump src dst ~on_eof =
+    let buf = Bytes.create 16384 in
+    let rec write_all off n =
+      if n = 0 then Lwt.return_unit
+      else
+        Lwt_unix.write dst buf off n >>= fun w -> write_all (off + w) (n - w)
+    in
+    let rec loop () =
+      Lwt_unix.read src buf 0 (Bytes.length buf) >>= fun n ->
+      if n = 0 then (on_eof (); Lwt.return_unit) else write_all 0 n >>= loop
+    in
+    Lwt.catch loop (fun _ -> on_eof (); Lwt.return_unit)
+  in
+  let serve (client, _) =
+    let up = Lwt_unix.socket Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+    Lwt.catch
+      (fun () ->
+        Lwt_unix.connect up (Unix.ADDR_UNIX to_path) >>= fun () ->
+        Lwt.join
+          [ pump client up ~on_eof:(fun () -> shutdown_send up);
+            pump up client ~on_eof:(fun () -> shutdown_send client) ])
+      (fun exn ->
+        log "relay: %s" (Printexc.to_string exn);
+        Lwt.return_unit)
+    >>= fun () -> close up >>= fun () -> close client
+  in
+  let rec loop () =
+    Lwt_unix.accept sock >>= fun pair ->
+    Lwt.async (fun () -> serve pair);
+    loop ()
+  in
+  loop ()
 
 (* --gen-ca mode: generate a fresh CA, write PEMs, exit. *)
 let do_gen_ca () =
@@ -462,6 +555,15 @@ let main () =
   if !gen_ca then begin
     do_gen_ca ();
     exit 0
+  end;
+  if !relay_from <> "" || !relay_to <> "" then begin
+    match unix_path !relay_to with
+    | Some to_path when !relay_from <> "" ->
+        Lwt_main.run (run_relay ~from:!relay_from ~to_path)
+    | _ ->
+        Printf.eprintf
+          "vm-egress-proxy: relay mode needs --relay-from HOST:PORT and --relay-to unix:PATH\n";
+        exit 2
   end;
   let allowlist =
     try Proxy_lib.parse_egress_hosts (Util.read_file !egress_hosts_path)

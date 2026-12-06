@@ -119,6 +119,16 @@
           };
           modules = [ ./nix/guest/_guest.nix ] ++ extraModules;
         };
+
+      # OCI image of a guest's tool set, for the Apptainer backend (#18).
+      # Same tool resolution as mkGuest (site overlays via extraModules);
+      # see nix/image.nix.
+      #   inputs.vm-launcher.mkImage { tools = [ "git" "jq" ]; extraModules = [ ... ]; }
+      mkImage = import ./nix/image.nix {
+        inherit (pkgs) lib;
+        inherit mkGuest;
+        vmLauncherPkg = self.packages.${system}.default;
+      };
     in {
       packages.${system} = {
         default   = vmLauncher;
@@ -127,6 +137,11 @@
         # PATH by the guest module; exported here so a host can drop it on
         # PATH too (it prints nothing off-VM), keeping one source of truth.
         vm-egress-status = import ./nix/guest/vm-egress-status.nix { inherit pkgs; };
+        # Small image built by CI so the mkImage path is exercised on every PR.
+        ociImage-example = mkImage {
+          name = "vm-launcher-example";
+          tools = [ "git" "jq" ];
+        };
       };
 
       # Raw guest module — a site imports this and supplies its own
@@ -168,7 +183,7 @@
 
       # Exposed so a site can build an extended guest:
       #   inputs.vm-launcher.mkGuest { extraModules = [ ./my-site-guest.nix ]; }
-      inherit mkGuest;
+      inherit mkGuest mkImage;
 
       devShells.${system}.default = pkgs.mkShell {
         buildInputs = (with ocamlPackages; [

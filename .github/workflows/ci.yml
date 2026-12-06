@@ -25,6 +25,22 @@ jobs:
         run: nix build -L .#vm-launcher
       - name: Evaluate flake outputs
         run: nix flake check --no-build
+      - name: Build example OCI image (mkImage, #18)
+        run: |
+          nix build -L .#ociImage-example -o image.tar.gz
+          # A loadable docker archive: manifest present, bash and jq inside.
+          tar -xzOf image.tar.gz manifest.json | nix run nixpkgs#jq -- -e '.[0].Layers | length > 0'
+          # Every layer, whatever the archive names them; then the merged
+          # root must carry the tools at /bin (not just in /nix/store).
+          for f in $(tar -tzf image.tar.gz | grep '\.tar$'); do tar -xzOf image.tar.gz "$f" | tar -t; done > files.txt
+          for b in bash jq git vm-egress-proxy; do
+            grep -qE "^(\./)?bin/$b\$" files.txt || { echo "missing /bin/$b"; exit 1; }
+          done
+          # Apptainer adds the running user only to a regular /etc/passwd.
+          for f in $(tar -tzf image.tar.gz | grep '\.tar$'); do tar -xzOf image.tar.gz "$f" | tar -tv; done > listing.txt
+          for e in passwd group; do
+            grep -qE "^-.* (\./)?etc/$e\$" listing.txt || { echo "/etc/$e is not a regular file"; exit 1; }
+          done
 
   secrets:
     runs-on: ubuntu-latest

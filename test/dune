@@ -28,3 +28,9 @@
  (name test_e2e_vm)
  (libraries vm_launcher_lib)
  (deps ../bin/main.exe))
+
+; Apptainer backend (#18): rendered binds / profile / init.sh / job.sh.
+(test
+ (name test_apptainer)
+ (libraries vm_launcher_lib yojson)
+ (deps (glob_files fixtures/*.json)))

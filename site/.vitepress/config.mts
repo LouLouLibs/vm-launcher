@@ -50,7 +50,7 @@ export default defineConfig({
     version,
     logo: '/logo.svg',
     nav: [
-      { text: 'Guide', link: '/getting-started', activeMatch: '^/(getting-started|running|policies|network|credentials|connectors|inside-the-vm|troubleshooting)' },
+      { text: 'Guide', link: '/getting-started', activeMatch: '^/(getting-started|running|apptainer|policies|network|credentials|connectors|inside-the-vm|troubleshooting)' },
       { text: 'Reference', link: '/cli', activeMatch: '^/(cli|contract)' },
       { text: 'Development', link: '/dev/architecture', activeMatch: '^/dev/' },
       { text: `v${version}`, items: [{ text: 'Source on GitHub', link: repo }] },
@@ -61,6 +61,7 @@ export default defineConfig({
         items: [
           { text: 'Getting started', link: '/getting-started' },
           { text: 'Running VMs', link: '/running' },
+          { text: 'Apptainer on Slurm', link: '/apptainer' },
           { text: 'Writing a policy', link: '/policies' },
           { text: 'Network and egress', link: '/network' },
           { text: 'Credentials and logins', link: '/credentials' },
